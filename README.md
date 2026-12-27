@@ -43,6 +43,8 @@ impl Database {
 
 Paralegal directly integrates with cargo and rustc, so running it is as easy as building your project (`cargo paralegal-flow`).
 
+See the [optional Unix supervisor experiment](crates/cli/tests/supervision/README.md) for per-unit compiler admission.
+
 ## Performance
 Paralegal is a fast cargo and rustc plugin that developers can run frequently
 (in CI for example) to find potential bugs as they develop their application.

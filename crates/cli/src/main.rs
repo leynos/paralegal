@@ -1,4 +1,6 @@
 #![feature(exit_status_error)]
+mod supervisor;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hasher};
@@ -101,6 +103,11 @@ fn cargo_orchestrator_main() -> anyhow::Result<()> {
     if args.get(1).is_some_and(|p| p == "paralegal-flow") {
         args.remove(1);
     }
+    let supervisor = supervisor::configured()?;
+    let mut cmd = Command::new(&cargo);
+    if let Some(path) = &supervisor {
+        supervisor::configure_cargo(&mut cmd, path)?;
+    }
     let rustc_wrapper_bin = ensure_wrapper_symlink()?;
     let mut args = ClapArgs::parse_from(args);
 
@@ -111,6 +118,9 @@ fn cargo_orchestrator_main() -> anyhow::Result<()> {
     config_hash_for_file(std::env::current_exe().ok(), &mut hasher);
     config_hash_for_file(Some(&rustc_wrapper_bin), &mut hasher);
 
+    if let Some(path) = &supervisor {
+        config_hash_for_file(Some(path), &mut hasher);
+    }
     let exec_hash = hasher.finish();
 
     let mut rustflags = get_rustflags()?;
@@ -126,7 +136,6 @@ fn cargo_orchestrator_main() -> anyhow::Result<()> {
         .other_options(["--offline".into()])
         .exec()?;
 
-    let mut cmd = Command::new(&cargo);
     cmd.args([args.cargo_subcommand.as_str(), "--message-format=json"])
         .arg("--target-dir")
         .arg(metadata.target_directory.join("paralegal"))
@@ -355,10 +364,15 @@ fn launcher_main() -> anyhow::Result<()> {
         .context("paralegal-flow shim invoked without a rustc-path argument")?;
     let rest: Vec<OsString> = argv.collect();
 
+    let supervisor = supervisor::configured()?;
+    if let Some(path) = &supervisor {
+        supervisor::validate_unit(path, &rustc_path, &rest)?;
+    }
+
     if is_trivial_rustc_invocation(&rest) {
         // Exec stock rustc as cargo intended. Never load librustc_driver,
         // so the libLLVM DT_NEEDED resolution doesn't have to succeed.
-        let err = exec_replace(&rustc_path, &rest);
+        let err = exec_replace(supervisor.as_deref(), &rustc_path, &rest);
         return Err(err)
             .with_context(|| format!("exec stock rustc at {}", Path::new(&rustc_path).display()));
     }
@@ -372,7 +386,7 @@ fn launcher_main() -> anyhow::Result<()> {
     let mut impl_argv: Vec<OsString> = Vec::with_capacity(rest.len() + 1);
     impl_argv.push(rustc_path);
     impl_argv.extend(rest);
-    let err = exec_replace(impl_path.as_os_str(), &impl_argv);
+    let err = exec_replace(supervisor.as_deref(), impl_path.as_os_str(), &impl_argv);
     Err(err).with_context(|| format!("exec analyzer at {}", impl_path.display()))
 }
 
@@ -413,18 +427,39 @@ fn is_trivial_rustc_invocation(args: &[OsString]) -> bool {
     seen_marker
 }
 
+/// Insert supervision outside the chosen program without changing its argv.
+fn exec_replace(
+    supervisor: Option<&Path>,
+    prog: &std::ffi::OsStr,
+    args: &[OsString],
+) -> std::io::Error {
+    let mut cmd = match supervisor {
+        Some(path) => supervisor::command(path, prog),
+        None => Command::new(prog),
+    };
+    cmd.args(args);
+    let err = exec_command(cmd);
+    match supervisor {
+        Some(path) => std::io::Error::new(
+            err.kind(),
+            format!("exec supervisor {}: {err}", path.display()),
+        ),
+        None => err,
+    }
+}
+
 /// On Unix, replace the current process; on other platforms, spawn-and-wait
 /// then exit with the child's status. Returns the underlying I/O error only
 /// when exec/spawn itself fails.
 #[cfg(unix)]
-fn exec_replace(prog: &std::ffi::OsStr, args: &[OsString]) -> std::io::Error {
+fn exec_command(mut cmd: Command) -> std::io::Error {
     use std::os::unix::process::CommandExt;
-    Command::new(prog).args(args).exec()
+    cmd.exec()
 }
 
 #[cfg(not(unix))]
-fn exec_replace(prog: &std::ffi::OsStr, args: &[OsString]) -> std::io::Error {
-    match Command::new(prog).args(args).status() {
+fn exec_command(mut cmd: Command) -> std::io::Error {
+    match cmd.status() {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(e) => e,
     }
